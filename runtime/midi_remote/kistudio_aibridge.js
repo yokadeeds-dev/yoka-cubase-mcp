@@ -12,7 +12,7 @@
 
 var midiremote_api = require('midiremote_api_v1')
 
-var BRIDGE_VERSION = '1.2.0'
+var BRIDGE_VERSION = '1.3.0'
 var NCH = 64        // mixer channels per bank
 var NOUT = 4        // output channels (index 0 = main out)
 var NPAR = 64       // plugin parameters per parameter-bank page
@@ -2030,12 +2030,15 @@ function daParams(req) {
     var n = da.getNumberOfParameters(lastMapping, obj)
     var first = req.offset === undefined ? 0 : Number(req.offset)
     var last = req.limit === undefined ? n : Math.min(n, first + Number(req.limit))
+    var q = req.q ? String(req.q).toLowerCase() : null
     var out = []
     for (var i = first; i < last; i++) {
         var tag = da.getParameterTagByIndex(lastMapping, obj, i)
+        var title = da.getParameterTitle(lastMapping, obj, tag, 128)
+        if (q !== null && String(title).toLowerCase().indexOf(q) < 0) { continue }
         out.push({
             index: i, tag: tag,
-            title: da.getParameterTitle(lastMapping, obj, tag, 128),
+            title: title,
             p: da.getParameterProcessValue(lastMapping, obj, tag),
             d: da.getParameterDisplayValue(lastMapping, obj, tag),
             u: da.getParameterDisplayUnits(lastMapping, obj, tag),

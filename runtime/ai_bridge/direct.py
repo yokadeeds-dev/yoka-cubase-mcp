@@ -27,6 +27,10 @@ if TYPE_CHECKING:
 
 # Parameter indexes of an insert slot object (titles are localized).
 SLOT_ON, SLOT_BYPASS = 0, 2
+# Words that address the instrument slot of an instrument track ("Synth" channel).
+INSTRUMENT_WORDS = {"instrument", "inst", "synth", "vsti", "乐器"}
+# Light stand-ins used to silently clear an instrument slot (see remove_plugin).
+INSTRUMENT_STAND_INS = ("DecentSampler", "Surge XT", "Retrologue", "HALion Sonic", "HALion Sonic SE")
 
 
 def _shown(p: dict[str, Any]) -> str:
@@ -41,8 +45,12 @@ class DirectOps:
         self.ops = ops
         self.c = ops.c
         self.OpError = OpError
-        self._catalogs: dict[str, list[dict[str, Any]]] = {}
+        # Plug-in lists are cached on the client so they survive across tool calls (one fetch takes ~2 s).
+        if not hasattr(self.c, "plugin_catalogs"):
+            self.c.plugin_catalogs = {}
+        self._catalogs: dict[str, list[dict[str, Any]]] = self.c.plugin_catalogs
         self._last_kind = ""
+        self._last_channel = 0
 
     # ---------------------------------------------------------- primitives --
 
@@ -52,17 +60,49 @@ class DirectOps:
     def tree(self, obj: int, depth: int = 1, max_rows: int = 400) -> list[dict[str, Any]]:
         return self.c.rows("datree", d="mix", obj=obj, depth=depth, max=max_rows, timeout=15)
 
-    def params(self, obj: int) -> list[dict[str, Any]]:
-        return self.c.rows("dapar", d="mix", obj=obj, timeout=15)
+    def params(self, obj: int, query: str | None = None) -> list[dict[str, Any]]:
+        # Script 1.3+ filters by title itself (q); older scripts ignore q and send everything.
+        fields = {"q": query} if query else {}
+        rows = self.c.rows("dapar", d="mix", obj=obj, timeout=60, **fields)
+        return [r for r in rows if not query or query.casefold() in r["title"].casefold()]
 
     def channel_id(self, ref: "ChannelRef") -> int:
         return int(self.c.request("rid", ref=f"{ref.g}:{ref.i}")["rid"])
 
+    CHANNEL_TYPES = {"audiochannel": "audio", "synth": "instrument", "midichannel": "midi", "outputchannel": "output",
+                     "inputchannel": "input", "groupchannel": "group", "fxchannel": "fx", "vcachannel": "vca",
+                     "samplerchannel": "sampler"}
+
+    def channel_types(self, refs: list[tuple[str, int]]) -> dict[tuple[str, int], str]:
+        """Channel type per bank position (mixer object type names mapped to short words)."""
+        root = int(self.call("getBaseObjectID"))
+        kinds = {r["id"]: r["tname"] for r in self.tree(root, depth=1)[1:]}
+        out = {}
+        for g, i in refs:
+            rid = int(self.c.request("rid", ref=f"{g}:{i}")["rid"])
+            tname = kinds.get(rid, "").lower()
+            out[(g, i)] = self.CHANNEL_TYPES.get(tname, tname or "unknown")
+        return out
+
     # -------------------------------------------------------------- inserts --
+
+    def instrument_slot(self, channel_obj: int) -> dict[str, Any] | None:
+        """The instrument plug-in slot: a 'Slot' directly below an instrument channel."""
+        rows = self.tree(channel_obj, depth=2)
+        slot = next((r for r in rows if r["parent"] == channel_obj and r["tname"] == "Slot"), None)
+        if slot is None:
+            return None
+        plug = next((r for r in rows if r["parent"] == slot["id"]), None)
+        return {
+            "slot": "instrument", "id": slot["id"],
+            "plugin_id": plug["id"] if plug else None, "plugin": plug["title"] if plug else None,
+            "uid": plug["uname"].rsplit("-", 1)[0] if plug else None, "params": plug["npar"] if plug else 0,
+        }
 
     def insert_slots(self, channel_obj: int) -> list[dict[str, Any]]:
         rows = self.tree(channel_obj, depth=1)
         self._last_kind = rows[0]["tname"] if rows else ""
+        self._last_channel = channel_obj
         children = rows[1:]
         folder = next((r for r in children if r["uname"].strip().casefold() == "inserts"), None)
         if folder is None:
@@ -92,6 +132,13 @@ class DirectOps:
         return ref, cid, self.insert_slots(cid)
 
     def _pick_slot(self, slots: list[dict[str, Any]], insert: Any, loaded: bool = True) -> dict[str, Any]:
+        if isinstance(insert, str) and insert.strip().casefold() in INSTRUMENT_WORDS:
+            slot = self.instrument_slot(self._last_channel)
+            if slot is None:
+                raise self.OpError("this channel has no instrument slot (only instrument tracks have one)")
+            if loaded and not slot["plugin"]:
+                raise self.OpError("the instrument slot is empty")
+            return slot
         if isinstance(insert, int) or (isinstance(insert, str) and insert.strip().isdigit()):
             n = int(insert)
             if not 1 <= n <= len(slots):
@@ -111,15 +158,21 @@ class DirectOps:
             raise self.OpError(f"insert slot {slot['slot']} is empty")
         return slot
 
-    def _vendor(self, uid: str | None) -> str | None:
-        for catalog in self._catalogs.values():
-            for entry in catalog:
-                if entry["uid"] == uid:
-                    return entry["vendor"]
+    def _vendor(self, uid: str | None, slot_id: int | None = None, kind: str | None = None) -> str | None:
+        if uid is None:
+            return None
+        for attempt in range(2):
+            for catalog in self._catalogs.values():
+                for entry in catalog:
+                    if entry["uid"] == uid:
+                        return entry["vendor"]
+            if attempt == 0 and slot_id is not None and kind and kind not in self._catalogs:
+                self.catalog(slot_id, kind)
         return None
 
     def list_inserts(self, spec: Any) -> dict[str, Any]:
-        ref, _, slots = self._channel(spec)
+        ref, cid, slots = self._channel(spec)
+        inst = self.instrument_slot(cid)
         inserts = []
         for s in slots:
             if not s["plugin"]:
@@ -127,10 +180,14 @@ class DirectOps:
             _, on = self._slot_flag(s["id"], SLOT_ON)
             _, bypass = self._slot_flag(s["id"], SLOT_BYPASS)
             inserts.append({
-                "slot": s["slot"], "plugin": s["plugin"], "vendor": self._vendor(s["uid"]),
+                "slot": s["slot"], "plugin": s["plugin"], "vendor": self._vendor(s["uid"], slots[0]["id"], self._last_kind or "audio"),
                 "uid": s["uid"], "on": on, "bypass": bypass, "parameters": s["params"],
             })
-        return {"channel": ref.label(), "inserts": inserts, "empty_slots": [s["slot"] for s in slots if not s["plugin"]]}
+        result: dict[str, Any] = {"channel": ref.label(), "inserts": inserts, "empty_slots": [s["slot"] for s in slots if not s["plugin"]]}
+        if inst is not None:
+            result["instrument"] = ({"plugin": inst["plugin"], "vendor": self._vendor(inst["uid"], inst["id"], "instrument"), "uid": inst["uid"],
+                                     "parameters": inst["params"]} if inst["plugin"] else None)
+        return result
 
     def set_insert_state(self, spec: Any, insert: Any, on: bool | None = None, bypass: bool | None = None) -> dict[str, Any]:
         ref, _, slots = self._channel(spec)
@@ -203,13 +260,24 @@ class DirectOps:
 
     # ------------------------------------------------------- load / remove --
 
-    def _wait_slot(self, channel_obj: int, slot_no: int, want_loaded: bool, timeout: float = 3.0) -> dict[str, Any]:
+    def _slot_now(self, channel_obj: int, slot_no: Any) -> dict[str, Any]:
+        if slot_no == "instrument":
+            return self.instrument_slot(channel_obj) or {}
+        return self.insert_slots(channel_obj)[int(slot_no) - 1]
+
+    def _wait_slot(self, channel_obj: int, slot_no: Any, want_loaded: bool, timeout: float = 3.0) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         while True:
-            slot = self.insert_slots(channel_obj)[slot_no - 1]
-            if bool(slot["plugin"]) == want_loaded or time.monotonic() > deadline:
+            slot = self._slot_now(channel_obj, slot_no)
+            if bool(slot.get("plugin")) == want_loaded or time.monotonic() > deadline:
                 return slot
             time.sleep(0.15)
+
+    def _slot_catalog(self, slots: list[dict[str, Any]], target: dict[str, Any]) -> list[dict[str, Any]]:
+        # The plug-in list depends on the slot type (audio / MIDI inserts, instruments).
+        if target["slot"] == "instrument":
+            return self.catalog(target["id"], "instrument")
+        return self.catalog(slots[0]["id"], self._last_kind or "audio")
 
     def load_plugin(self, spec: Any, plugin: str, slot: Any = None, vendor: str | None = None, replace: bool = False) -> dict[str, Any]:
         ref, cid, slots = self._channel(spec)
@@ -224,8 +292,7 @@ class DirectOps:
                     f"insert slot {target['slot']} already holds {target['plugin']}; pass replace=true to swap it "
                     "(its current settings are discarded)"
                 )
-        # The plug-in list depends on the slot type (audio vs. MIDI inserts), so cache it per channel type.
-        entry = self.resolve_plugin(self.catalog(slots[0]["id"], self._last_kind or "audio"), plugin, vendor)
+        entry = self.resolve_plugin(self._slot_catalog(slots, target), plugin, vendor)
         ok = bool(self.call("pm.trySetSlotPlugin", target["id"], entry["uid"], True))
         after = self._wait_slot(cid, target["slot"], True)
         loaded = after["uid"] == entry["uid"]
@@ -244,8 +311,9 @@ class DirectOps:
         # resetSlotPlugin opens a modal "Discard / Keep" dialog when the plug-in was edited.
         # trySetSlotPlugin(dontAskDiscard=True) swaps without asking, and resetting a freshly
         # loaded (unedited) plug-in does not ask either.
-        catalog = self.catalog(slots[0]["id"], self._last_kind or "audio")
-        stand_in = next((e for e in catalog if e["name"] == "StudioEQ" and e["uid"] != slot["uid"]), None) or \
+        catalog = self._slot_catalog(slots, slot)
+        preferred = INSTRUMENT_STAND_INS if slot["slot"] == "instrument" else ("StudioEQ",)
+        stand_in = next((e for name in preferred for e in catalog if e["name"] == name and e["uid"] != slot["uid"]), None) or \
             next((e for e in catalog if e["uid"] != slot["uid"]), None)
         if stand_in is not None:
             self.call("pm.trySetSlotPlugin", slot["id"], stand_in["uid"], True)
@@ -255,20 +323,26 @@ class DirectOps:
 
     # ----------------------------------------------------------- parameters --
 
-    def _plugin_params(self, spec: Any, insert: Any) -> tuple["ChannelRef", dict[str, Any], list[dict[str, Any]]]:
+    def _plugin_params(self, spec: Any, insert: Any, query: str | None = None) -> tuple["ChannelRef", dict[str, Any], list[dict[str, Any]]]:
         ref, _, slots = self._channel(spec)
         slot = self._pick_slot(slots, insert)
-        return ref, slot, self.params(slot["plugin_id"])
+        return ref, slot, self.params(slot["plugin_id"], query)
 
     @staticmethod
     def _public_param(p: dict[str, Any]) -> dict[str, Any]:
         return {"index": p["index"] + 1, "name": p["title"], "value": p["p"], "display": _shown(p),
                 "type": p["type"], "automatable": p["auto"]}
 
-    def plugin_params(self, spec: Any, insert: Any) -> dict[str, Any]:
-        ref, slot, params = self._plugin_params(spec, insert)
-        return {"channel": ref.label(), "slot": slot["slot"], "plugin": {"name": slot["plugin"], "vendor": self._vendor(slot["uid"])},
-                "parameters": [self._public_param(p) for p in params]}
+    def plugin_params(self, spec: Any, insert: Any, query: str | None = None, limit: int | None = None) -> dict[str, Any]:
+        ref, slot, shown = self._plugin_params(spec, insert, query)
+        kind = "instrument" if slot["slot"] == "instrument" else (self._last_kind or "audio")
+        result = {"channel": ref.label(), "slot": slot["slot"],
+                  "plugin": {"name": slot["plugin"], "vendor": self._vendor(slot["uid"], slot["id"], kind)},
+                  "total_parameters": slot["params"], "matches": len(shown),
+                  "parameters": [self._public_param(p) for p in shown[: limit or 400]]}
+        if len(shown) > (limit or 400):
+            result["note"] = "list truncated; narrow it with query or raise limit"
+        return result
 
     @staticmethod
     def _find(params: list[dict[str, Any]], param: Any) -> dict[str, Any] | None:
@@ -290,8 +364,20 @@ class DirectOps:
     def set_plugin_param(self, spec: Any, insert: Any, param: Any, value: float | None = None, display: Any = None) -> dict[str, Any]:
         if value is None and display is None:
             raise self.OpError("give value (0-1) or display (number in display units, or text)")
-        ref, slot, params = self._plugin_params(spec, insert)
-        target = self._find(params, param)
+        by_index = isinstance(param, int) or (isinstance(param, str) and param.strip().isdigit())
+        ref, _, slots = self._channel(spec)
+        slot = self._pick_slot(slots, insert)
+        # Large instruments have thousands of parameters: fetch only the ones whose title matches.
+        params = [] if by_index else self.params(slot["plugin_id"], str(param).strip())
+        if by_index:
+            n = int(param)
+            if not 1 <= n <= slot["params"]:
+                raise self.OpError(f"parameter index must be 1..{slot['params']}")
+            tag = int(self.call("getParameterTagByIndex", slot["plugin_id"], n - 1))
+            now = self._read(slot["plugin_id"], tag)
+            target = {"index": n - 1, "tag": tag, "title": self.call("getParameterTitle", slot["plugin_id"], tag, 128), **now}
+        else:
+            target = self._find(params, param)
         if target is None:
             raise self.OpError(f"parameter {param!r} not found (or ambiguous) on {slot['plugin']}", [p["title"] for p in params][:120])
         obj, tag = slot["plugin_id"], target["tag"]

@@ -228,6 +228,13 @@ class BridgeOps:
     def list_channels(self, include_empty: bool = False) -> dict[str, Any]:
         tracks = [self.channel("ch", i) for i in range(self.nch) if include_empty or self.st.title("ch", i)]
         outputs = [self.channel("out", i) for i in range(self.nout) if include_empty or self.st.title("out", i)]
+        if self.direct is not None and tracks:
+            try:
+                kinds = self.direct.channel_types([("ch", t["position"] - 1) for t in tracks if t["name"]])
+                for t in tracks:
+                    t["type"] = kinds.get(("ch", t["position"] - 1))
+            except BridgeError:
+                pass
         result: dict[str, Any] = {
             "tracks": tracks,
             "outputs": outputs,
@@ -473,9 +480,9 @@ class BridgeOps:
     def _public(params: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [{k: v for k, v in p.items() if not k.startswith("_")} for p in params]
 
-    def plugin_params(self, spec: Any, insert: Any) -> dict[str, Any]:
+    def plugin_params(self, spec: Any, insert: Any, query: str | None = None, limit: int | None = None) -> dict[str, Any]:
         if self.direct is not None:
-            return self.direct.plugin_params(spec, insert)
+            return self.direct.plugin_params(spec, insert, query, limit)
         g, ref = self._viewer(spec)
         slot0 = self._resolve_insert(g, ref, insert)
         plug, params = self._load_params(g, slot0)

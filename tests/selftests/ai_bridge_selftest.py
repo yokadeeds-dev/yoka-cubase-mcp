@@ -17,6 +17,7 @@ import math
 import queue
 import sys
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -84,6 +85,7 @@ class FakeCubase:
         self.bank = {"is": 0, "io": 0}
         self.tempo = 120.0
         self.fired: list[int] = []
+        self.on_command = None
         self.inbox: "queue.Queue[tuple[int, ...] | None]" = queue.Queue()
         self.deliver = None
         self.view_cache: dict = {}
@@ -115,7 +117,7 @@ class FakeCubase:
         return ("On" if p >= 0.5 else "Off"), ""
 
     def view(self, g: str):
-        slots = self.inserts[self.selected] if g == "is" else self.master_inserts
+        slots = self.inserts.setdefault(self.selected, [None] * 16) if g == "is" else self.master_inserts
         return slots[self.pos[g]]
 
     def view_state(self, g: str) -> dict:
@@ -241,6 +243,9 @@ class FakeCubase:
                 return
             self.fired.append(req["i"])
             self.emit(ack)
+            if self.on_command:
+                category, command = command_table.table()["commands"][req["i"]]
+                self.on_command(f"{category}/{command}")
         elif op == "tempo":
             self.emit(ack)
             self.tempo = float(req["bpm"])
@@ -471,6 +476,112 @@ class FakeDirect:
         return True
 
 
+# ------------------------------------------------------------ fake desktop --
+
+class FakeDialog:
+    def __init__(self, hwnd: int, title: str, buttons: dict[str, int] | None = None, standard: bool = False) -> None:
+        self.hwnd, self.title, self.buttons, self.standard, self.edits = hwnd, title, buttons or {}, standard, []
+
+    def describe(self) -> dict:
+        return {"hwnd": self.hwnd, "title": self.title, "standard": self.standard, "buttons": list(self.buttons)}
+
+
+class FakeDesk:
+    """Window side of Cubase: Add Track dialog, in-place rename editor, project windows."""
+
+    PROJECT_WINDOW_WORDS = ("工程 - ",)
+    SELECT_FOLDER = ("选择文件夹",)
+    SAMPLE_RATE_ADJUST = ("调整工程设置",)
+    SAMPLE_RATE_KEEP = ("允许不同采样率",)
+    ADD_KINDS = {"AddTrack/Audio": "Audio", "AddTrack/FX Channel": "FX", "AddTrack/Instrument": "Instrument"}
+
+    def __init__(self, cubase: FakeCubase) -> None:
+        self.cubase = cubase
+        self.projects = ["AIBridge_Test"]
+        self.dialog: FakeDialog | None = None
+        self.edit_text: str | None = None
+        self.counter = 0
+        cubase.on_command = self.command
+
+    # cubase side -------------------------------------------------------
+    def _set_tracks(self, tracks: list[str], selected: int) -> None:
+        cb = self.cubase
+        old = list(cb.tracks)
+        cb.tracks = tracks
+        for i in range(max(len(old), len(tracks))):
+            name = tracks[i] if i < len(tracks) else ""
+            for k in ("vol", "pan", "mute", "solo", "rec", "mon", "sel"):
+                cb.v.setdefault(("ch", i, k), 0.7 if k == "vol" else 0.0)
+            if i >= len(old) or old[i] != name:
+                cb.emit({"t": "title", "g": "ch", "i": i, "name": name})
+        if tracks:
+            cb.set_value("ch", selected, "sel", 1.0)
+
+    def command(self, name: str) -> None:
+        cb = self.cubase
+        if name in self.ADD_KINDS:
+            self.dialog = FakeDialog(4242, "添加轨道")
+            self._pending_kind = self.ADD_KINDS[name]
+        elif name == "Edit/Rename First Selected Track":
+            self.edit_text = cb.tracks[cb.selected]
+        elif name == "Project/Remove Selected Tracks":
+            tracks = [t for n, t in enumerate(cb.tracks) if n != cb.selected]
+            self._set_tracks(tracks, 0)
+        elif name == "Project/Duplicate Tracks":
+            tracks = list(cb.tracks)
+            tracks.insert(cb.selected + 1, cb.tracks[cb.selected] + " 2")
+            self._set_tracks(tracks, cb.selected + 1)
+
+    # desktop API used by ProjectOps --------------------------------------
+    def project_windows(self) -> list[str]:
+        return list(self.projects)
+
+    def top_windows(self) -> list:
+        return [(1000 + n, f"Cubase Pro 工程 - {p}", "Steinberg") for n, p in enumerate(self.projects)]
+
+    def dialogs(self) -> list:
+        return [self.dialog] if self.dialog else []
+
+    def find_button(self, d, *captions):
+        return next((d.buttons[c] for c in captions if c in d.buttons), None)
+
+    def click(self, hwnd) -> None:
+        self.dialog = None
+
+    def press(self, hwnd: int, vk: int) -> None:
+        if self.dialog and hwnd == self.dialog.hwnd and vk == 0x0D:
+            self.dialog = None
+            self.counter += 1
+            cb = self.cubase
+            tracks = list(cb.tracks) + [f"{self._pending_kind} {self.counter:02d}"]
+            self._set_tracks(tracks, len(tracks) - 1)
+        elif hwnd == 77 and vk == 0x0D and self.edit_text is not None:
+            cb = self.cubase
+            tracks = list(cb.tracks)
+            tracks[cb.selected] = self.edit_text
+            self.edit_text = None
+            self._set_tracks(tracks, cb.selected)
+            cb.emit({"t": "title", "g": "sel", "i": 0, "name": tracks[cb.selected]})
+
+    def in_place_edit(self, project_hwnd=None):
+        return 77 if self.edit_text is not None else None
+
+    def set_text(self, hwnd: int, text: str) -> str:
+        self.edit_text = text
+        return text
+
+    def wait_for(self, predicate, timeout, poll=0.05):
+        deadline = time.monotonic() + timeout
+        while True:
+            value = predicate()
+            if value or time.monotonic() > deadline:
+                return value
+            time.sleep(poll)
+
+    def close_window(self, hwnd: int) -> None:
+        pass
+
+
 # ----------------------------------------------------------------- tests --
 
 def make(da: bool = False) -> tuple[FakeCubase, BridgeOps]:
@@ -652,6 +763,38 @@ def test_direct_plugins() -> None:
     print("  direct access (Cubase 15 plug-in loading) OK")
 
 
+def test_tracks() -> None:
+    from runtime.ai_bridge.project import ProjectError, ProjectOps
+
+    fake = FakeCubase()
+    desk = FakeDesk(fake)
+    client = BridgeClient(transport_factory=fake)
+    pm = ProjectOps(client, desk=desk)
+    r = pm.add_track("audio", "人声 Vocal")
+    assert r["ok"] and r["added"][0]["name"] == "人声 Vocal" and r["added"][0]["position"] == 4, r
+    r = pm.add_track("fx", "Reverb", count=2)
+    assert [a["name"] for a in r["added"]] == ["Reverb 1", "Reverb 2"], r
+    assert pm.rename_track("Reverb 2", "Delay")["name"] == "Delay"
+    r = pm.duplicate_track("Bass", "Bass DI")
+    assert r["copy"] == "Bass DI" and fake.tracks[1] == "Bass DI", (r, fake.tracks)
+    try:
+        pm.remove_track("Bass DI")
+    except ProjectError as e:
+        assert "confirm" in str(e)
+    else:
+        raise AssertionError("remove without confirm must fail")
+    r = pm.remove_track("Bass DI", confirm=True)
+    assert "Bass DI" not in r["tracks"] and "Bass DI" not in fake.tracks, r
+    desk.projects.append("Other")
+    try:
+        pm.add_track("audio")
+    except ProjectError as e:
+        assert "2 projects are open" in str(e) and e.details["open_projects"] == ["AIBridge_Test", "Other"]
+    else:
+        raise AssertionError("several open projects must block command-based track operations")
+    print("  tracks (add / rename / duplicate / remove / several-projects guard) OK")
+
+
 def test_reload_and_timeout() -> None:
     fake, ops = make()
     fake.tracks.append("Strings")
@@ -687,7 +830,8 @@ def test_tool_layer() -> None:
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
-              test_plugin_params, test_transport_and_commands, test_direct_plugins, test_reload_and_timeout, test_tool_layer):
+              test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks, test_reload_and_timeout,
+              test_tool_layer):
         t()
     print("ALL OK")
     return 0

@@ -228,6 +228,13 @@ class BridgeClient:
             self._transport.close()
         self._transport = None
 
+    def reset_state(self) -> None:
+        """Forget everything cached (after switching projects) and reload it on the next ensure()."""
+        self.close()
+        self.state = BridgeState()
+        self.hello = None
+        self._synced_online = -1
+
     # ------------------------------------------------------------ requests --
 
     def send(self, op: str, **fields: Any) -> int:

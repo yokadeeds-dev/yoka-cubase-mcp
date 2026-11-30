@@ -25,7 +25,7 @@ _CHANNEL = {
 }
 _INSERT = {
     "type": ["string", "integer"],
-    "description": "Insert slot number 1-16, or the plug-in name (exact or unique part).",
+    "description": "Insert slot number 1-16, the plug-in name (exact or unique part), or 'instrument' for an instrument track's instrument.",
 }
 
 
@@ -92,9 +92,14 @@ BRIDGE_TOOLS: list[Tool] = [
         name="cubase_get_plugin_params",
         description=(
             "Lists every parameter of one insert plug-in with name, normalized value and Cubase's display text. "
-            "Never opens plug-in editors. On Cubase 14 this selects the track first. Read-only on Cubase 15."
+            "Never opens plug-in editors. On Cubase 14 this selects the track first. Read-only on Cubase 15. "
+            "query filters by parameter name (instruments can have thousands of parameters)."
         ),
-        inputSchema=_schema({"channel": _CHANNEL, "insert": _INSERT}, ["channel", "insert"]),
+        inputSchema=_schema({
+            "channel": _CHANNEL, "insert": _INSERT,
+            "query": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 400},
+        }, ["channel", "insert"]),
     ),
     Tool(
         name="cubase_set_plugin_param",
@@ -138,15 +143,16 @@ BRIDGE_TOOLS: list[Tool] = [
         name="cubase_load_plugin",
         description=(
             "Loads an installed plug-in into an insert slot of a track or the main output (into the first empty "
-            "slot unless slot is given), through Cubase's plug-in manager -- no GUI. plugin = exact or unique part "
-            "of the name (or its UID); vendor narrows the match. Replacing an occupied slot needs replace=true "
-            "(its settings are discarded). Then use cubase_set_plugin_param. Cubase 15.0.20+. Zone=yellow."
+            "slot unless slot is given), or an instrument into an instrument track (slot='instrument'), through "
+            "Cubase's plug-in manager -- no GUI. plugin = exact or unique part of the name (or its UID); vendor "
+            "narrows the match. Replacing an occupied slot needs replace=true (its settings are discarded). Then use "
+            "cubase_set_plugin_param. Cubase 15.0.20+. Zone=yellow."
         ),
         inputSchema=_schema({
             "channel": _CHANNEL,
             "plugin": {"type": "string"},
             "vendor": {"type": "string"},
-            "slot": {"type": "integer", "minimum": 1, "maximum": 16},
+            "slot": {"type": ["integer", "string"], "description": "1-16, or 'instrument'."},
             "replace": {"type": "boolean", "default": False},
         }, ["channel", "plugin"]),
     ),
@@ -178,6 +184,95 @@ BRIDGE_TOOLS: list[Tool] = [
             "fn": {"type": "string"},
             "args": {"type": "array"},
         }, ["action"]),
+    ),
+    Tool(
+        name="cubase_list_projects",
+        description=(
+            "Open Cubase projects (by window), whether the bridge is online (it only runs in the ACTIVE project) "
+            "and any open Cubase dialog with its buttons. Read-only, zone=green. Windows only."
+        ),
+        inputSchema=_schema({}),
+    ),
+    Tool(
+        name="cubase_open_project",
+        description=(
+            "Opens a .cpr (starting Cubase if needed) and answers the opening dialogs (project folder for templates, "
+            "'activate new project'). sample_rate: 'ask' (default: stop and report when the project's rate differs "
+            "from the audio device), 'adjust' or 'keep'. close_others (default true) closes the other open projects, "
+            "because with several open Cubase sends commands to the front window but the bridge to the active one; "
+            "their unsaved changes follow others: 'keep_if_unsaved' (leave such a project open), 'save' or 'discard' "
+            "([DESTRUCTIVE] discard loses changes). Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "path": {"type": "string"},
+            "close_others": {"type": "boolean", "default": True},
+            "others": {"type": "string", "enum": ["keep_if_unsaved", "save", "discard"], "default": "keep_if_unsaved"},
+            "sample_rate": {"type": "string", "enum": ["ask", "adjust", "keep"], "default": "ask"},
+        }, ["path"]),
+    ),
+    Tool(
+        name="cubase_new_project",
+        description=(
+            "Creates and opens a new empty project <folder>/<name>.cpr (default folder: Documents/Cubase Projects/<name>) "
+            "from a blank project (made once from a factory template), or from template=<.cpr path>; saves it once. "
+            "Open projects are closed first; their unsaved changes follow others as in cubase_open_project. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "name": {"type": "string"},
+            "folder": {"type": "string"},
+            "template": {"type": "string", "description": "Optional .cpr to start from (its tracks are kept)."},
+            "others": {"type": "string", "enum": ["keep_if_unsaved", "save", "discard"], "default": "keep_if_unsaved"},
+        }, ["name"]),
+    ),
+    Tool(
+        name="cubase_save_project",
+        description="Saves the active project (File > Save) over its file. Zone=yellow.",
+        inputSchema=_schema({}),
+    ),
+    Tool(
+        name="cubase_close_project",
+        description=(
+            "Closes the active project. With unsaved changes it needs save=true or save=false ([DESTRUCTIVE] false "
+            "discards them). Other open projects stay inactive afterwards (bridge offline) until one is opened again. Zone=yellow."
+        ),
+        inputSchema=_schema({"save": {"type": "boolean"}}),
+    ),
+    Tool(
+        name="cubase_add_track",
+        description=(
+            "Adds tracks (type audio, audio_mono, instrument, midi, sampler, drum, group, fx, folder, vca, marker, chord, "
+            "tempo) with Cubase's default settings and names them (count>1 appends a number). An instrument track "
+            "starts empty: load the instrument with cubase_load_plugin slot='instrument'. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "type": {"type": "string", "enum": ["audio", "audio_mono", "instrument", "midi", "sampler", "drum", "group", "fx",
+                                                "folder", "vca", "marker", "chord", "tempo"], "default": "audio"},
+            "name": {"type": "string"},
+            "count": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1},
+        }),
+    ),
+    Tool(
+        name="cubase_rename_track",
+        description="Renames a track (any language). Selects it first. Zone=yellow.",
+        inputSchema=_schema({"channel": _CHANNEL, "name": {"type": "string"}}, ["channel", "name"]),
+    ),
+    Tool(
+        name="cubase_duplicate_track",
+        description="Duplicates a track (events, inserts, settings) and optionally names the copy. Zone=yellow.",
+        inputSchema=_schema({"channel": _CHANNEL, "name": {"type": "string"}}, ["channel"]),
+    ),
+    Tool(
+        name="cubase_remove_track",
+        description="Removes a track with its events and settings; needs confirm=true. [DESTRUCTIVE] Zone=red.",
+        inputSchema=_schema({"channel": _CHANNEL, "confirm": {"type": "boolean", "default": False}}, ["channel"]),
+    ),
+    Tool(
+        name="cubase_answer_dialog",
+        description=(
+            "Answers an open Cubase dialog by its button caption as listed by cubase_list_projects (e.g. '保存', "
+            "'不保存', '激活'), or 'enter' / 'escape' for custom-drawn dialogs. Only when the user's intent is clear. Zone=yellow."
+        ),
+        inputSchema=_schema({"button": {"type": "string"}, "title": {"type": "string"}}, ["button"]),
     ),
     Tool(
         name="cubase_get_transport",
@@ -253,7 +348,67 @@ def _ops() -> BridgeOps:
     return BridgeOps(client)
 
 
+PROJECT_TOOLS = {
+    "cubase_list_projects", "cubase_open_project", "cubase_new_project", "cubase_save_project", "cubase_close_project",
+    "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
+}
+
+
+def _shared_client() -> BridgeClient:
+    global _client
+    with _client_lock:
+        if _client is None:
+            _client = BridgeClient()
+        return _client
+
+
+def _run_project(name: str, args: dict[str, Any]) -> Any:
+    try:
+        from runtime.ai_bridge.project import ProjectOps
+    except ImportError as e:  # desktop helpers need Windows (pywin32)
+        raise BridgeError(f"project and track management needs Windows: {e}") from e
+    client = _shared_client()
+    pm = ProjectOps(client)
+    with client.lock:
+        if name == "cubase_list_projects":
+            return pm.list_projects()
+        if name == "cubase_open_project":
+            return pm.open_project(str(args["path"]), bool(args.get("close_others", True)),
+                                   str(args.get("others", "keep_if_unsaved")), str(args.get("sample_rate", "ask")))
+        if name == "cubase_new_project":
+            return pm.new_project(str(args["name"]), args.get("folder"), args.get("template"),
+                                  str(args.get("others", "keep_if_unsaved")))
+        if name == "cubase_save_project":
+            return pm.save_project()
+        if name == "cubase_close_project":
+            return pm.close_project(args.get("save"))
+        if name == "cubase_add_track":
+            return pm.add_track(str(args.get("type", "audio")), args.get("name"), int(args.get("count", 1)))
+        if name == "cubase_rename_track":
+            return pm.rename_track(args["channel"], str(args["name"]))
+        if name == "cubase_duplicate_track":
+            return pm.duplicate_track(args["channel"], args.get("name"))
+        if name == "cubase_remove_track":
+            return pm.remove_track(args["channel"], bool(args.get("confirm", False)))
+        if name == "cubase_answer_dialog":
+            return pm.answer_dialog(str(args["button"]), args.get("title"))
+    raise KeyError(name)
+
+
+def _guard_commands() -> None:
+    """Key commands act on the front project window; refuse while several projects are open."""
+    try:
+        from runtime.ai_bridge.project import ProjectOps
+    except ImportError:  # not on Windows: no window information
+        return
+    ProjectOps(_shared_client()).guard_single_project()
+
+
 def _run(name: str, args: dict[str, Any]) -> Any:
+    if name in PROJECT_TOOLS:
+        return _run_project(name, args)
+    if name == "cubase_run_command":
+        _guard_commands()
     if name == "cubase_search_commands":
         return {"commands": command_table.search(str(args["query"]), int(args.get("limit", 25)))}
     if name == "cubase_remove_plugin" and not args.get("confirm"):
@@ -272,7 +427,7 @@ def _run(name: str, args: dict[str, Any]) -> Any:
         if name == "cubase_list_inserts":
             return ops.list_inserts(args["channel"])
         if name == "cubase_get_plugin_params":
-            return ops.plugin_params(args["channel"], args["insert"])
+            return ops.plugin_params(args["channel"], args["insert"], args.get("query"), args.get("limit"))
         if name == "cubase_set_plugin_param":
             return ops.set_plugin_param(args["channel"], args["insert"], args["param"], args.get("value"), args.get("display"))
         if name == "cubase_set_insert_state":
@@ -329,5 +484,7 @@ async def handle_bridge_tool(name: str, args: dict[str, Any], run: Callable[[str
             env["observed"] = {"details": e.details}
     except (BridgeNotConnected, BridgeTimeout, BridgeError) as e:
         env.update(ok=False, verified=False, error=str(e))
+        if getattr(e, "details", None) is not None:
+            env["observed"] = {"details": e.details}
     env["timestamp"] = _now_iso()
     return _content(env)
