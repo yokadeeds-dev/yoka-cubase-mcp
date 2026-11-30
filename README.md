@@ -8,6 +8,11 @@
 
 **📖 Using it (beyond install):** [User Guide](docs/USER_GUIDE.md) — what to say, how to read results, the safety zones, tool groups, workflows and studio gotchas.
 
+> **AI Bridge** (`runtime/ai_bridge/`, `cubase_*` tools): a MIDI Remote API script plus a SysEx link
+> that can replace the Mackie path — all mixer channels with full names, exact dB/pan, plug-in parameters by name,
+> transport, tempo, every Cubase key command, and on Cubase 15.0.20+ loading/removing any installed plug-in via the
+> plug-in manager. Setup and status (Chinese): [`docs/ai_bridge.md`](docs/ai_bridge.md).
+
 ---
 
 ## Was das ist

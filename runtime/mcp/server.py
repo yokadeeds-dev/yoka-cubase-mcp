@@ -44,6 +44,7 @@ from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
 from runtime.ahk.bridge import DAW_ACTIONS, AhkBridge
+from runtime.ai_bridge.tools import BRIDGE_TOOL_NAMES, BRIDGE_TOOLS, handle_bridge_tool
 from runtime.mackie.closedloop import ClosedLoopController
 from runtime.mackie.units import db_to_value14, value14_to_db
 from runtime.midi_bridge.send_cc import (
@@ -1460,6 +1461,9 @@ _ALL_TOOLS: list[Tool] = [
     ),
 ]
 
+# AI-Bridge (Cubase MIDI Remote API, runtime/ai_bridge): eigene cubase_*-Tools.
+_ALL_TOOLS += BRIDGE_TOOLS
+
 
 # ---------- Tool-Gating (optional) ----------
 # Voller Funktionsumfang ist oeffentlich (AGPL-3.0 + kommerzielle Lizenz), kein
@@ -1489,6 +1493,9 @@ async def list_tools() -> list[Tool]:
 async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextContent]:
     args = arguments or {}
     daw = _get_daw_arg(args)
+
+    if name in BRIDGE_TOOL_NAMES:
+        return await handle_bridge_tool(name, args)
 
     # ---- Optional-Module-Guard ----
     # Falls ein gegatetes Tool aufgerufen wird, dessen optionale Module fehlen:

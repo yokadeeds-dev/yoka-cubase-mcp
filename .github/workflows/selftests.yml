@@ -57,6 +57,9 @@ jobs:
       - name: Cubase command-map selftest (Drift-Guard fuer cubase_command_midi_map.json)
         run: python -m tests.selftests.cubase_commands_selftest
 
+      - name: AI-Bridge selftest (simulierter Cubase, keine MIDI-Ports)
+        run: python -m tests.selftests.ai_bridge_selftest
+
       - name: MCP-Server smoketest
         # mcp_server_smoketest spawned einen Subprocess via stdio — sollte überall laufen
         run: python -m tests.selftests.mcp_server_smoketest
