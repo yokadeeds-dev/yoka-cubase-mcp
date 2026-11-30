@@ -24,9 +24,9 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 |---|---|
 | `cubase_list_projects` | 打开的工程、桥接是否在线、当前挂着的 Cubase 对话框及其按钮 |
 | `cubase_open_project` | 打开 .cpr（Cubase 没开就启动它）；默认先关掉其他工程 |
-| `cubase_new_project` | 新建空工程（默认放在 `文档\Cubase Projects\<名字>`）；默认先关掉其他工程 |
+| `cubase_new_project` | 新建空工程（默认放在 `文档\Cubase Projects\<名字>`）；默认先关掉其他工程，结果的 `closed` 列出关掉了哪些 |
 | `cubase_save_project` / `cubase_close_project` | 保存 / 关闭当前工程；有未保存改动时关闭要明确 `save=true/false` |
-| `cubase_add_track` | 加轨：audio、instrument、midi、group、fx、folder 等，可命名、可一次加多条 |
+| `cubase_add_track` | 加轨：audio、instrument、midi、group、fx、folder 等，可命名、可一次加多条。FX 轨加好后是空的：Cubase「添加 FX 轨」对话框预选的效果器（默认 REVerence）会被删掉，列在 `removed_dialog_effects`，之后 `cubase_load_plugin` 装进第 1 槽｜删除需 Cubase 15 |
 | `cubase_rename_track` / `cubase_duplicate_track` | 改名（中文也行）/ 复制轨道 |
 | `cubase_remove_track` | 删除轨道，需 `confirm=true` |
 | `cubase_answer_dialog` | 按按钮文字回答 Cubase 的对话框（只在意图明确时用） |

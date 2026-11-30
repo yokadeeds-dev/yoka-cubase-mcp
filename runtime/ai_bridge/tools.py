@@ -215,7 +215,8 @@ BRIDGE_TOOLS: list[Tool] = [
         description=(
             "Creates and opens a new empty project <folder>/<name>.cpr (default folder: Documents/Cubase Projects/<name>) "
             "from a blank project (made once from a factory template), or from template=<.cpr path>; saves it once. "
-            "Open projects are closed first; their unsaved changes follow others as in cubase_open_project. Zone=yellow."
+            "Open projects are closed first (listed in the result's closed); their unsaved changes follow others as in "
+            "cubase_open_project. Zone=yellow."
         ),
         inputSchema=_schema({
             "name": {"type": "string"},
@@ -242,7 +243,9 @@ BRIDGE_TOOLS: list[Tool] = [
         description=(
             "Adds tracks (type audio, audio_mono, instrument, midi, sampler, drum, group, fx, folder, vca, marker, chord, "
             "tempo) with Cubase's default settings and names them (count>1 appends a number). An instrument track "
-            "starts empty: load the instrument with cubase_load_plugin slot='instrument'. Zone=yellow."
+            "starts empty: load the instrument with cubase_load_plugin slot='instrument'. An FX track starts empty too: "
+            "the effect the Add FX Track dialog preselects is removed (Cubase 15; listed in removed_dialog_effects), "
+            "so cubase_load_plugin fills slot 1. Zone=yellow."
         ),
         inputSchema=_schema({
             "type": {"type": "string", "enum": ["audio", "audio_mono", "instrument", "midi", "sampler", "drum", "group", "fx",

@@ -317,7 +317,7 @@ class FakeDirect:
         for i, name in enumerate(cubase.tracks):
             kind = "MidiChannel" if name == "Drums" else "AudioChannel"
             self._channel(500 + i * 100, kind, name)
-        self._channel(900, "OutputChannel", "Stereo Out")
+        self._channel(9000, "OutputChannel", "Stereo Out")  # tracks added later take 500 + i * 100
 
     def _channel(self, cid: int, kind: str, title: str) -> None:
         self.nodes[cid] = {"uname": kind, "tname": kind, "title": title, "children": [cid + 1]}
@@ -331,7 +331,7 @@ class FakeDirect:
 
     def rid(self, ref: str) -> int:
         g, i = ref.split(":")
-        return 900 if g == "out" else 500 + int(i) * 100
+        return 9000 if g == "out" else 500 + int(i) * 100
 
     def _children(self, obj: int) -> list[int]:
         if obj in self.slot_kind:
@@ -554,6 +554,14 @@ class FakeDesk:
             self.counter += 1
             cb = self.cubase
             tracks = list(cb.tracks) + [f"{self._pending_kind} {self.counter:02d}"]
+            if cb.direct is not None:
+                cid = 500 + (len(tracks) - 1) * 100
+                cb.direct._channel(cid, "FxChannel" if self._pending_kind == "FX" else "AudioChannel", tracks[-1])
+                if self._pending_kind == "FX":
+                    # Like Cubase: the Add FX Track dialog loads the effect it preselects into slot 1.
+                    cb.direct.next_obj += 1
+                    cb.direct.instances[cid + 2] = {"uid": "F" * 32, "name": "REVerence", "id": cb.direct.next_obj,
+                                                    "params": [], "edited": False}
             self._set_tracks(tracks, len(tracks) - 1)
         elif hwnd == 77 and vk == 0x0D and self.edit_text is not None:
             cb = self.cubase
@@ -579,7 +587,12 @@ class FakeDesk:
             time.sleep(poll)
 
     def close_window(self, hwnd: int) -> None:
-        pass
+        n = hwnd - 1000  # project windows, see top_windows (no unsaved changes in this fake)
+        if 0 <= n < len(self.projects):
+            self.projects.pop(n)
+
+    def launch_with(self, path: str) -> None:
+        self.projects.append(Path(path).stem)
 
 
 # ----------------------------------------------------------------- tests --
@@ -774,6 +787,7 @@ def test_tracks() -> None:
     assert r["ok"] and r["added"][0]["name"] == "人声 Vocal" and r["added"][0]["position"] == 4, r
     r = pm.add_track("fx", "Reverb", count=2)
     assert [a["name"] for a in r["added"]] == ["Reverb 1", "Reverb 2"], r
+    assert all("Cubase 14" in a["note"] for a in r["added"]), r  # no direct access: the dialog's effect stays
     assert pm.rename_track("Reverb 2", "Delay")["name"] == "Delay"
     r = pm.duplicate_track("Bass", "Bass DI")
     assert r["copy"] == "Bass DI" and fake.tracks[1] == "Bass DI", (r, fake.tracks)
@@ -793,6 +807,41 @@ def test_tracks() -> None:
     else:
         raise AssertionError("several open projects must block command-based track operations")
     print("  tracks (add / rename / duplicate / remove / several-projects guard) OK")
+
+
+def test_fx_track_starts_empty() -> None:
+    from runtime.ai_bridge.project import ProjectOps
+
+    fake = FakeCubase(da=True)
+    pm = ProjectOps(BridgeClient(transport_factory=fake), desk=FakeDesk(fake))
+    r = pm.add_track("fx", "混响")
+    entry = r["added"][0]
+    assert r["ok"] and entry["name"] == "混响" and entry["position"] == 4, r
+    assert entry["removed_dialog_effects"] == ["REVerence (slot 1)"] and "note" not in entry, r
+    ops = BridgeOps(pm.c)
+    assert ops.list_inserts("混响")["inserts"] == [], ops.list_inserts("混响")
+    assert ops.load_plugin("混响", "ValhallaRoom")["slot"] == 1
+    r = pm.add_track("audio", "人声")
+    assert "removed_dialog_effects" not in r["added"][0], r  # only FX tracks are touched
+    print("  FX track starts empty (dialog effect removed) OK")
+
+
+def test_new_project_reports_closed() -> None:
+    import tempfile
+
+    from runtime.ai_bridge.project import ProjectOps
+
+    fake = FakeCubase()
+    desk = FakeDesk(fake)
+    pm = ProjectOps(BridgeClient(transport_factory=fake), desk=desk)
+    with tempfile.TemporaryDirectory() as tmp:
+        template = Path(tmp) / "template.cpr"
+        template.write_bytes(b"cpr")
+        r = pm.new_project("测试曲01", folder=str(Path(tmp) / "测试曲01"), template=str(template))
+        assert (Path(tmp) / "测试曲01" / "测试曲01.cpr").is_file()
+    assert r["closed"] == [{"project": "AIBridge_Test", "closed": True, "unsaved_changes": None}], r
+    assert r["steps"][0] == "closed: AIBridge_Test" and r["open_projects"] == ["测试曲01"], r
+    print("  new project lists the projects it closed OK")
 
 
 def test_reload_and_timeout() -> None:
@@ -830,8 +879,8 @@ def test_tool_layer() -> None:
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
-              test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks, test_reload_and_timeout,
-              test_tool_layer):
+              test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
+              test_fx_track_starts_empty, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

@@ -272,7 +272,7 @@ class ProjectOps:
             source = BLANK_PROJECT if BLANK_PROJECT.is_file() else DEFAULT_TEMPLATE
         if not source.is_file():
             raise ProjectError(f"template not found: {source}")
-        self._close_projects(self.desk.project_windows(), others)
+        closed = self._close_projects(self.desk.project_windows(), others)
         target_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         opened = self.open_project(str(target), sample_rate="adjust", folder=str(target_dir))
@@ -295,8 +295,12 @@ class ProjectOps:
         if template is None and source == DEFAULT_TEMPLATE:
             BLANK_PROJECT.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(target, BLANK_PROJECT)
+        # The open projects were closed above, before open_project ran, so its own `closed` is usually empty.
+        closed += opened["closed"]
+        steps = (["closed: " + ", ".join(r["project"] for r in closed)] if closed else []) + \
+            [s for s in opened["steps"] if not s.startswith("closed: ")]
         return {"ok": opened["ok"], "project": name, "path": str(target), "source": str(source),
-                "removed_template_tracks": removed, "steps": opened["steps"], "closed": opened["closed"],
+                "removed_template_tracks": removed, "steps": steps, "closed": closed,
                 "open_projects": opened["open_projects"], "bridge_online": opened["bridge_online"]}
 
     def save_project(self) -> dict[str, Any]:
@@ -375,8 +379,32 @@ class ProjectOps:
                 entry["name"] = self.rename_selected(wanted, ops)["name"]
             after = ops.list_channels()["tracks"]
             entry["position"] = next((t["position"] for t in after if t["name"] == entry["name"] and t["name"] not in before), None)
+            if kind == "fx":
+                entry.update(self._clear_dialog_effects(ops, entry["position"] or entry["name"]))
             added.append(entry)
         return {"ok": all(a["name"] for a in added), "added": added}
+
+    @staticmethod
+    def _clear_dialog_effects(ops: Any, channel: Any) -> dict[str, Any]:
+        """The Add FX Track dialog loads the effect it shows (the last one picked; REVerence by default) into
+        insert slot 1. Remove it so an FX track starts empty and cubase_load_plugin fills slot 1. The plug-in
+        was just created with default settings, so nothing is lost."""
+        if ops.direct is None:
+            return {"note": "Cubase 14 cannot remove plug-ins through the bridge: the effect preselected in the "
+                            "Add FX Track dialog may sit in insert slot 1 (check with cubase_list_inserts)"}
+        removed, kept = [], []
+        try:
+            for ins in ops.direct.list_inserts(channel)["inserts"]:
+                ok = ops.direct.remove_plugin(channel, ins["slot"])["ok"]
+                (removed if ok else kept).append(f"{ins['plugin']} (slot {ins['slot']})")
+        except BridgeError as e:
+            kept.append(f"? ({e})")
+        result: dict[str, Any] = {"removed_dialog_effects": removed}
+        if kept:
+            # The track exists either way, so report instead of failing the whole call.
+            result["note"] = ("could not remove the effect the Add FX Track dialog loaded: " + ", ".join(kept) +
+                              "; check with cubase_list_inserts")
+        return result
 
     def rename_selected(self, name: str, ops: Any = None) -> dict[str, Any]:
         ops = ops or self._ops()
